@@ -34,7 +34,9 @@ final class QontakChannelTest extends TestCase
             ->with('template-id', 'channel-id', $envelope->getMessage())
             ->andReturn(new Response('messageId', 'Foo bar'));
 
-        (new QontakChannel($client))->send(new stdClass(), $this->notification($envelope));
+        $response = (new QontakChannel($client))->send(new stdClass(), $this->notification($envelope));
+
+        $this->assertSame('messageId', $response?->getMessageId(), 'returned for Laravel NotificationSent');
     }
 
     public function test_it_releases_job_using_rate_limit_exception(): void

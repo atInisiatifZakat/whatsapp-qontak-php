@@ -313,6 +313,17 @@ class InvoicePaid extends Notification implements ShouldQueue, QontakNotificatio
 
 Remove `$tries` from the notification: a released job counts as an attempt, so `$tries = 1` fails it on the retry.
 
+`QontakChannel::send()` returns the Qontak `Response`, so Laravel's `NotificationSent` event carries it. Listen to
+it to store the message id, e.g. to match Qontak delivery webhooks later:
+
+```php
+Event::listen(function (NotificationSent $event) {
+    if ($event->channel === QontakChannel::class && $event->response !== null) {
+        $event->response->getMessageId();
+    }
+});
+```
+
 [Optional] Implement `HasQontakSubject` to tell a message log which record the notification is about, e.g. the
 donation behind a notification sent to a donor. The package itself does not read it.
 
