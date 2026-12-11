@@ -9,43 +9,61 @@ use Webmozart\Assert\Assert;
 final class Credential
 {
     /**
-     * @var string
+     * Mekari API Gateway, HMAC signed request (current Qontak API).
      */
-    private $username;
+    public const AUTH_HMAC = 'hmac';
 
     /**
-     * @var string
+     * Legacy Qontak OAuth password grant (service-chat.qontak.com, deprecated).
      */
-    private $password;
+    public const AUTH_OAUTH = 'oauth';
+
+    private string $authMode;
 
     /**
-     * @var string
+     * Passing a non empty username and password keeps the legacy OAuth flow for backward compatibility.
+     * Use Credential::hmac() for the Mekari API Gateway.
      */
-    private $clientId;
+    public function __construct(
+        private string $username,
+        private string $password,
+        private string $clientId,
+        private string $clientSecret,
+        ?string $authMode = null,
+    ) {
+        $this->authMode = $authMode ?? ($username !== '' && $password !== '' ? self::AUTH_OAUTH : self::AUTH_HMAC);
 
-    /**
-     * @var string
-     */
-    private $clientSecret;
-
-    public function __construct(string $username, string $password, string $clientId, string $clientSecret)
-    {
-        $this->username = $username;
-        $this->password = $password;
-        $this->clientId = $clientId;
-        $this->clientSecret = $clientSecret;
+        Assert::inArray($this->authMode, [self::AUTH_HMAC, self::AUTH_OAUTH]);
     }
 
+    public static function hmac(string $clientId, string $clientSecret): self
+    {
+        Assert::stringNotEmpty($clientId);
+        Assert::stringNotEmpty($clientSecret);
+
+        return new self('', '', $clientId, $clientSecret, self::AUTH_HMAC);
+    }
+
+    /**
+     * Accepted keys: client_id, client_secret, and optionally auth ("hmac" or "oauth"), username, password.
+     */
     public static function fromArray(array $data): self
     {
-        Assert::allStringNotEmpty($data);
-
-        Assert::keyExists($data, 'username');
-        Assert::keyExists($data, 'password');
         Assert::keyExists($data, 'client_id');
         Assert::keyExists($data, 'client_secret');
+        Assert::stringNotEmpty($data['client_id']);
+        Assert::stringNotEmpty($data['client_secret']);
 
-        return new self($data['username'], $data['password'], $data['client_id'], $data['client_secret']);
+        $username = self::optionalString($data, 'username');
+        $password = self::optionalString($data, 'password');
+        $authMode = self::optionalString($data, 'auth');
+
+        if ($authMode === self::AUTH_OAUTH) {
+            Assert::stringNotEmpty($username, 'The "username" is required for oauth authentication.');
+            Assert::stringNotEmpty($password, 'The "password" is required for oauth authentication.');
+        }
+
+        return new self($username, $password, $data['client_id'], $data['client_secret'], $authMode === '' ? null : $authMode);
     }
 
     public function getUsername(): string
@@ -68,6 +86,16 @@ final class Credential
         return $this->clientSecret;
     }
 
+    public function getAuthMode(): string
+    {
+        return $this->authMode;
+    }
+
+    public function usesHmac(): bool
+    {
+        return $this->authMode === self::AUTH_HMAC;
+    }
+
     public function toArray(): array
     {
         return [
@@ -78,10 +106,26 @@ final class Credential
         ];
     }
 
+    /**
+     * Payload of the legacy OAuth password grant.
+     */
     public function getOAuthCredential(): array
     {
         return $this->toArray() + [
             'grant_type' => 'password',
         ];
+    }
+
+    private static function optionalString(array $data, string $key): string
+    {
+        $value = $data[$key] ?? null;
+
+        if ($value === null) {
+            return '';
+        }
+
+        Assert::string($value, \sprintf('The "%s" must be a string.', $key));
+
+        return $value;
     }
 }
