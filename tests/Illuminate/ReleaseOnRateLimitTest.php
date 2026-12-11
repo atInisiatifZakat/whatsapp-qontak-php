@@ -13,6 +13,7 @@ use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
 use Inisiatif\WhatsappQontakPhp\Exceptions\RateLimitException;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
 use Inisiatif\WhatsappQontakPhp\Illuminate\ReleaseOnRateLimit;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QueuedQontakNotification;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakBulkNotification;
 use Inisiatif\WhatsappQontakPhp\RateLimit\Throttle;
@@ -82,7 +83,7 @@ final class ReleaseOnRateLimitTest extends TestCase
             use QueuedQontakNotification;
         };
 
-        $middleware = $notification->middleware(null, 'qontak');
+        $middleware = $notification->middleware(null, QontakChannel::class);
 
         $this->assertCount(1, $middleware);
         $this->assertInstanceOf(ReleaseOnRateLimit::class, $middleware[0]);
@@ -90,6 +91,15 @@ final class ReleaseOnRateLimitTest extends TestCase
         $this->assertSame(1, $notification->maxExceptions);
         $this->assertGreaterThan(new DateTimeImmutable('+5 hours'), $notification->retryUntil());
         $this->assertFalse($middleware[0]->isBulk());
+    }
+
+    public function test_other_channels_of_the_notification_are_not_throttled(): void
+    {
+        $notification = new class() {
+            use QueuedQontakNotification;
+        };
+
+        $this->assertSame([], $notification->middleware(null, 'mail'));
     }
 
     public function test_bulk_notification_gets_a_bulk_middleware(): void

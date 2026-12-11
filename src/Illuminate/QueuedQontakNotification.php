@@ -30,6 +30,11 @@ trait QueuedQontakNotification
      */
     public function middleware($notifiable = null, ?string $channel = null): array
     {
+        // Laravel queues one job per channel: throttle only the Qontak one, not mail or SMS.
+        if ($channel !== null && $channel !== QontakChannel::class) {
+            return [];
+        }
+
         $fallback = $this instanceof QontakShouldDelay ? $this->getReleaseDelay() : 30;
 
         return [new ReleaseOnRateLimit($fallback, $this instanceof QontakBulkNotification)];
