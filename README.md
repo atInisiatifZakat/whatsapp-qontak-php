@@ -278,6 +278,18 @@ class InvoicePaid extends Notification implements ShouldQueue, QontakNotificatio
 
 Remove `$tries` from the notification: a released job counts as an attempt, so `$tries = 1` fails it on the retry.
 
+[Optional] Implement `HasQontakSubject` to tell a message log which record the notification is about, e.g. the
+donation behind a notification sent to a donor. The package itself does not read it.
+
+```php
+use Inisiatif\WhatsappQontakPhp\Illuminate\HasQontakSubject;
+
+public function getQontakSubject(): ?object
+{
+    return $this->invoice;
+}
+```
+
 ### Testing your application
 
 `ClientFactory::makeTestingClient()` returns a `NullClient` that sends nothing and returns a fake `Response`.
