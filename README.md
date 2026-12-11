@@ -137,8 +137,20 @@ try {
 An HTTP 429 throws `RateLimitException` (code `429`). `getRetryAfter()` reads the `Retry-After` header,
 then `RateLimit-*` / `X-RateLimit-*` headers, then the legacy `rate_limit_reset` value in the body.
 
-- **Queued notifications**: `QontakChannel` releases the job back to the queue for that delay plus 2 seconds.
-  When the API gives no delay, it uses `QontakShouldDelay::getReleaseDelay()` if the notification implements it.
+- **Queued notifications and jobs**: use the `ReleaseOnRateLimit` job middleware, it releases the job back to the
+  queue for that delay plus 2 seconds (30 + 2 when the API gives no delay). The `QueuedQontakNotification` trait
+  wires it for a queued notification, see [Using in Laravel](#using-in-laravel-as-notification-channel).
+  For a job that sends through the client or a non queued notification, add it yourself:
+  ```php
+  use Inisiatif\WhatsappQontakPhp\Illuminate\ReleaseOnRateLimit;
+
+  public function middleware(): array
+  {
+      return [new ReleaseOnRateLimit(fallbackSeconds: 30)];
+  }
+  ```
+  `QontakChannel` cannot release a queued notification by itself: Laravel hands the queue job to
+  `SendQueuedNotifications`, not to the notification, so without the middleware a 429 fails the job.
 - **In process retry** is off by default. Enable it with `RetryPolicy`:
   ```php
   new ClientOptions(retryPolicy: new RetryPolicy(maxRetries: 2, maxDelaySeconds: 10));
@@ -146,6 +158,41 @@ then `RateLimit-*` / `X-RateLimit-*` headers, then the legacy `rate_limit_reset`
   The client sleeps for the announced delay (or 1, 2, 4... seconds when unknown) and gives up when the API asks to
   wait longer than `maxDelaySeconds`. Only 429 is retried: server errors (5xx) never are, because the broadcast
   endpoint is not idempotent and a retry could send the message twice.
+
+### Staying under the rate limit
+
+Qontak limits requests per organization, e.g. `rate_limit_limit: 100` in the 429 body. Register a `Throttle` so
+queued sends never reach it, and `ReleaseOnRateLimit` releases a job instead of calling Qontak when the budget of
+the current window is used up:
+
+```php
+use Inisiatif\WhatsappQontakPhp\RateLimit\Throttle;
+use Inisiatif\WhatsappQontakPhp\Illuminate\ReleaseOnRateLimit;
+use Inisiatif\WhatsappQontakPhp\Illuminate\LaravelCounterStore;
+
+// AppServiceProvider::boot()
+ReleaseOnRateLimit::useThrottle(fn () => Throttle::fromArray(
+    new LaravelCounterStore($this->app->make('cache')->store('redis')),
+    [
+        'rate_limit' => 40,         // sends per window for this application
+        'rate_limit_window' => 1,   // seconds
+        'bulk_share' => 0.5,        // part of the budget bulk notifications may use
+        'prefix' => 'qontak-throttle',
+    ],
+));
+```
+
+- The counters live in the cache store you pass. Use one with atomic increments shared by all workers (redis,
+  database, memcached).
+- **Several applications on one Qontak account**: each one needs its own share, and the shares together must stay
+  under the account limit (e.g. 40 + 30 + 10 for a limit of 100, keeping a margin). Applications with a common cache
+  store may share one budget by using the same store and prefix.
+- Notifications implementing `QontakBulkNotification` only use `bulk_share` of the budget, so transactional
+  messages are not stuck behind a mass send.
+- After a 429 that still gets through, every worker of the application pauses until Qontak resets.
+- Released jobs are spread over a few seconds, so they do not all wake up in the same window.
+- Only queued sends that run through the middleware are throttled. A notification sent with `notifyNow()` outside a
+  job is not.
 
 ### Events
 
@@ -230,10 +277,12 @@ use Inisiatif\WhatsappQontakPhp\Illuminate\Envelope;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakNotification;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QueuedQontakNotification;
 
 class InvoicePaid extends Notification implements ShouldQueue, QontakNotification, QontakShouldDelay
 {
     use Queueable;
+    use QueuedQontakNotification;
 
     public function via($notifiable): array
     {
@@ -255,7 +304,37 @@ class InvoicePaid extends Notification implements ShouldQueue, QontakNotificatio
 }
 ```
 
-When the notification is queued and Qontak answers 429, the job is released back to the queue instead of failing.
+`QueuedQontakNotification` adds:
+
+- `middleware()`: `ReleaseOnRateLimit`, so a 429 releases the job instead of failing it.
+- `$maxExceptions = 1`: any other error fails the job at once. The broadcast endpoint is not idempotent, a retry
+  after a timeout or 5xx could send the message twice.
+- `retryUntil()`: 429s are waited out for up to one hour. Override the method to change it.
+
+Remove `$tries` from the notification: a released job counts as an attempt, so `$tries = 1` fails it on the retry.
+
+`QontakChannel::send()` returns the Qontak `Response`, so Laravel's `NotificationSent` event carries it. Listen to
+it to store the message id, e.g. to match Qontak delivery webhooks later:
+
+```php
+Event::listen(function (NotificationSent $event) {
+    if ($event->channel === QontakChannel::class && $event->response !== null) {
+        $event->response->getMessageId();
+    }
+});
+```
+
+[Optional] Implement `HasQontakSubject` to tell a message log which record the notification is about, e.g. the
+donation behind a notification sent to a donor. The package itself does not read it.
+
+```php
+use Inisiatif\WhatsappQontakPhp\Illuminate\HasQontakSubject;
+
+public function getQontakSubject(): ?object
+{
+    return $this->invoice;
+}
+```
 
 ### Testing your application
 

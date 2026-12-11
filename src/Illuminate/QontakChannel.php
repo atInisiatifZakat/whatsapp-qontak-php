@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Inisiatif\WhatsappQontakPhp\Illuminate;
 
+use Inisiatif\WhatsappQontakPhp\Response;
 use Inisiatif\WhatsappQontakPhp\ClientInterface;
 use Inisiatif\WhatsappQontakPhp\RateLimit\RateLimit;
 use Inisiatif\WhatsappQontakPhp\Exceptions\RateLimitException;
@@ -22,14 +23,17 @@ final class QontakChannel
     }
 
     /**
+     * Returns the Qontak response, which Laravel passes to the NotificationSent event: listen to it to store the
+     * message id. Null when the job was released after a 429.
+     *
      * @param mixed $notifiable
      */
-    public function send($notifiable, QontakNotification $notification): void
+    public function send($notifiable, QontakNotification $notification): ?Response
     {
         $envelope = $notification->toQontak($notifiable);
 
         try {
-            $this->client->send($envelope->getTemplateId(), $envelope->getChannelId(), $envelope->getMessage());
+            return $this->client->send($envelope->getTemplateId(), $envelope->getChannelId(), $envelope->getMessage());
         } catch (ClientSendingException $e) {
             $job = $this->queuedJob($notification);
 
@@ -38,6 +42,8 @@ final class QontakChannel
             }
 
             $job->release($this->releaseDelay($notification, $e));
+
+            return null;
         }
     }
 
