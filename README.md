@@ -1,31 +1,53 @@
 # WhatsApp Qontak API
 
-Sending WhatsApp message via Qontak API, using [HTTPlug](https://github.com/php-http/httplug).
+Send WhatsApp template messages through the [Qontak Omnichannel API](https://docs.qontak.com/docs/omnichannel-hub),
+using any [PSR-18](https://www.php-fig.org/psr/psr-18/) HTTP client.
+
+Requests go to the Mekari API Gateway (`https://api.mekari.com`) and are signed with
+[Mekari HMAC authentication](https://qontak.stoplight.io/docs/omnichannel-hub/3f11066e2ce6c-api-mekari-v1-0).
+The old `service-chat.qontak.com` host is deprecated by Qontak, see [Migrating from the legacy API](#migrating-from-the-legacy-api).
+
+## Requirements
+
+- PHP 8.0 or newer
+- A PSR-18 HTTP client and PSR-17 factories, discovered automatically
 
 ## Installation
 
-First install HTTPlug [adapter or client](https://docs.php-http.org/en/latest/clients.html)
-and PSR-17 package compatible
+Install an HTTP client and a PSR-17 implementation, for example:
 
 ```bash
-composer require php-http/curl-client laminas/laminas-diactoros
+composer require php-http/curl-client nyholm/psr7
 ```
 
-and then install this package :
+Then install this package:
 
 ```bash
 composer require inisiatif/whatsapp-qontak-php
 ```
 
+## Getting credentials
+
+1. Log in to [developers.mekari.com](https://developers.mekari.com/) with your Mekari SSO account.
+2. Open **Applications** and create an application **under the same company as your Qontak account**,
+   with the Qontak Chat scopes you need.
+3. Copy the **client ID** and **client secret**.
+
+> If the application belongs to another company, the gateway accepts the signature but Qontak answers
+> `401 {"status":"error","error":{"code":401,"messages":["Invalid credentials"]}}`.
+
+You also need:
+
+| Value | Where to find it |
+| --- | --- |
+| Template ID | `GET /qontak/chat/v1/templates/whatsapp`. The template must be `APPROVED`. |
+| Channel integration ID | `GET /qontak/chat/v1/integrations?target_channel=wa`, or the `channel_integration_id` of the template detail (`GET /qontak/chat/v1/templates/{id}/whatsapp`) |
+
+Keep the client secret out of version control, for example in a git ignored `.env` file.
+
 ## Usage
 
 ### Non framework usage
-
-First your must be created a valid and approved WhatsApp template.
-
-Requests are sent to the Mekari API Gateway (`https://api.mekari.com`) and signed with
-[Mekari HMAC authentication](https://qontak.stoplight.io/docs/omnichannel-hub/3f11066e2ce6c-api-mekari-v1-0).
-Create an application at [developers.mekari.com](https://developers.mekari.com/) to get the client ID and client secret.
 
 ```php
 use Inisiatif\WhatsappQontakPhp\Client;
@@ -37,68 +59,166 @@ use Inisiatif\WhatsappQontakPhp\Message\Message;
 use Inisiatif\WhatsappQontakPhp\Message\Receiver;
 use Inisiatif\WhatsappQontakPhp\Message\Language;
 
-$credentials = Credential::hmac('mekariClientId', 'mekariClientSecret');
+$client = new Client(Credential::hmac('client-id', 'client-secret'));
 
-$client = new Client($credentials);
+// Receiver: phone number with country code, without "+"
+$receiver = new Receiver('6281234567890', 'John Doe');
 
-// Create message receiver
-$receiver = new Receiver('+6281318788271', 'Nuradiyana');
-
-// [Optional] Create language, supported 'en' and 'id', default is 'id'
+// [Optional] Language, 'id' (default) or 'en'
 $language = new Language('id');
 
-// [Optional] Create params message body
+// [Optional] Values of the template body variables {{1}}, {{2}}, ... in order
 $body = [
-    new Body('Nuradiyana'),
-    new Body('Gorengan'),
+    new Body('John Doe'),
+    new Body('INV-001'),
 ];
 
-// [Optional] Create header message, support "DOCUMENT", "VIDEO", "IMAGE"
-$header = new Header(
-    Header::TYPE_DOCUMENT, 'https://example.com/link-to-file-url.pdf', 'file-name.pdf'
-);
+// [Optional] Header media: Header::TYPE_IMAGE, Header::TYPE_VIDEO or Header::TYPE_DOCUMENT
+$header = new Header(Header::TYPE_IMAGE, 'https://example.com/banner.jpg', 'banner.jpg');
 
-// [Optional] Create buttons
+// [Optional] Dynamic button values, in template order
 $buttons = [new Button('url', 'https://example.com')];
 
 $message = new Message($receiver, $language, $body, $header, $buttons);
-$response = $client->send('templateId', 'channelId', $message);
+$response = $client->send('template-id', 'channel-integration-id', $message);
 
-// Message Id and Receiver Name
-echo $response->getMessageId();
-echo $response->getName();
+$response->getMessageId(); // broadcast id
+$response->getName();      // receiver name
+$response->getData();      // raw "data" of the API response
+```
 
-// All raw data
-\var_dump($response->getData());
+The body and button arrays must match the template exactly, otherwise Qontak answers `422`
+(e.g. `Message Template has 4 variable, please adjust your payload.`).
+
+### Options
+
+The fourth constructor argument takes a `ClientOptions`, meant to be used with named arguments:
+
+```php
+use Inisiatif\WhatsappQontakPhp\ClientOptions;
+use Inisiatif\WhatsappQontakPhp\RateLimit\RetryPolicy;
+
+$client = new Client($credential, $httpClient, $logger, new ClientOptions(
+    baseUrl: 'https://api.mekari.com/qontak/chat/v1',     // default
+    eventDispatcher: $psr14Dispatcher,                    // see Events
+    retryPolicy: new RetryPolicy(maxRetries: 2),          // see Rate limit
+));
+```
+
+### Handling errors
+
+Every exception extends `Inisiatif\WhatsappQontakPhp\Exceptions\ClientSendingException`.
+For HTTP errors, the code is the HTTP status and the message is the raw response body.
+
+| Exception | When |
+| --- | --- |
+| `RateLimitException` | HTTP 429, see [Rate limit](#rate-limit) |
+| `TransportException` | network failure (DNS, timeout, ...), also a PSR-18 `ClientExceptionInterface` |
+| `UnexpectedResponseException` | HTTP 2xx with a body that is not the expected JSON |
+| `ClientSendingException` | any other HTTP error, e.g. `401` (credentials) or `422` (payload) |
+
+```php
+use Inisiatif\WhatsappQontakPhp\Exceptions\RateLimitException;
+use Inisiatif\WhatsappQontakPhp\Exceptions\ClientSendingException;
+
+try {
+    $client->send('template-id', 'channel-integration-id', $message);
+} catch (RateLimitException $e) {
+    $seconds = $e->getRetryAfter(); // null when the API did not tell
+} catch (ClientSendingException $e) {
+    $status = $e->getCode();
+    $body = $e->getMessage();
+    $httpResponse = $e->getResponse(); // PSR-7 response, null for network errors
+}
+```
+
+### Rate limit
+
+An HTTP 429 throws `RateLimitException` (code `429`). `getRetryAfter()` reads the `Retry-After` header,
+then `RateLimit-*` / `X-RateLimit-*` headers, then the legacy `rate_limit_reset` value in the body.
+
+- **Queued notifications**: `QontakChannel` releases the job back to the queue for that delay plus 2 seconds.
+  When the API gives no delay, it uses `QontakShouldDelay::getReleaseDelay()` if the notification implements it.
+- **In process retry** is off by default. Enable it with `RetryPolicy`:
+  ```php
+  new ClientOptions(retryPolicy: new RetryPolicy(maxRetries: 2, maxDelaySeconds: 10));
+  ```
+  The client sleeps for the announced delay (or 1, 2, 4... seconds when unknown) and gives up when the API asks to
+  wait longer than `maxDelaySeconds`. Only 429 is retried: server errors (5xx) never are, because the broadcast
+  endpoint is not idempotent and a retry could send the message twice.
+
+### Events
+
+Pass any [PSR-14](https://www.php-fig.org/psr/psr-14/) dispatcher in `ClientOptions`. All events live in
+`Inisiatif\WhatsappQontakPhp\Events` and expose the template ID, channel ID, message and attempt number.
+
+| Event | When | Extra data |
+| --- | --- | --- |
+| `MessageSending` | before every HTTP attempt | |
+| `MessageSent` | message accepted | `getResponse()`, `getDurationMs()` |
+| `MessageRateLimited` | every HTTP 429 | `getRateLimit()`, `willRetry()`, `getRetryInSeconds()` |
+| `MessageFailed` | right before `send()` throws | `getException()`, `getDurationMs()` |
+
+Laravel's dispatcher is not PSR-14, bridge it with `CallableEventDispatcher`:
+
+```php
+use Inisiatif\WhatsappQontakPhp\Events\CallableEventDispatcher;
+
+new ClientOptions(eventDispatcher: new CallableEventDispatcher(fn (object $event) => event($event)));
 ```
 
 ### Using in Laravel as Notification Channel
 
-1. Add new config value in `config/services.php` and then setting each value in `.env`
+1. Add the config in `config/services.php`, then set the values in `.env`:
 
 ```php
 'qontak' => [
     // Mekari API credentials (developers.mekari.com)
     'client_id' => env('QONTAK_CLIENT_ID'),
     'client_secret' => env('QONTAK_CLIENT_SECRET'),
+
     // Optional
-    // 'base_url' => env('QONTAK_BASE_URL'),        // default https://api.mekari.com/qontak/chat/v1
-    // 'max_retries' => 0,                          // in-process retries on HTTP 429
-    // 'max_retry_delay' => 10,                     // give up retrying when the API asks to wait longer (seconds)
+    'base_url' => env('QONTAK_BASE_URL'),       // default https://api.mekari.com/qontak/chat/v1
+    'max_retries' => 0,                         // in process retries on HTTP 429
+    'max_retry_delay' => 10,                    // give up when the API asks to wait longer (seconds)
 ],
 ```
 
-2. Add this code in `register` method `AppServiceProvider`
+2. Register the client in the `register` method of `AppServiceProvider`:
 
 ```php
-$this->app->singleton(\Inisiatif\WhatsappQontakPhp\ClientInterface::class, function () {
-    return $this->app->runningUnitTests() ? \Inisiatif\WhatsappQontakPhp\ClientFactory::makeTestingClient() :  \Inisiatif\WhatsappQontakPhp\ClientFactory::makeFromArray(
-        config('services.qontak')
-    );
+use Inisiatif\WhatsappQontakPhp\ClientFactory;
+use Inisiatif\WhatsappQontakPhp\ClientInterface;
+
+$this->app->singleton(ClientInterface::class, function ($app) {
+    return $app->runningUnitTests()
+        ? ClientFactory::makeTestingClient()
+        : ClientFactory::makeFromArray(config('services.qontak'), null, $app->make('log'));
 });
 ```
 
-3. Then create or register `ContakChannel` in notification class
+To also dispatch [events](#events), build the client yourself. Note that a `ClientOptions` you pass replaces the
+`base_url`, `max_retries` and `max_retry_delay` config keys:
+
+```php
+use Inisiatif\WhatsappQontakPhp\Client;
+use Inisiatif\WhatsappQontakPhp\Credential;
+use Inisiatif\WhatsappQontakPhp\ClientOptions;
+use Inisiatif\WhatsappQontakPhp\RateLimit\RetryPolicy;
+use Inisiatif\WhatsappQontakPhp\Events\CallableEventDispatcher;
+
+$this->app->singleton(ClientInterface::class, function ($app) {
+    $config = config('services.qontak');
+
+    return new Client(Credential::fromArray($config), null, $app->make('log'), new ClientOptions(
+        baseUrl: $config['base_url'] ?? null,
+        eventDispatcher: new CallableEventDispatcher(fn (object $event) => event($event)),
+        retryPolicy: new RetryPolicy(maxRetries: (int) ($config['max_retries'] ?? 0)),
+    ));
+});
+```
+
+3. Use `QontakChannel` in a notification:
 
 ```php
 use Illuminate\Bus\Queueable;
@@ -108,91 +228,71 @@ use Inisiatif\WhatsappQontakPhp\Message\Message;
 use Inisiatif\WhatsappQontakPhp\Message\Receiver;
 use Inisiatif\WhatsappQontakPhp\Illuminate\Envelope;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakNotification;
 
-class InvoicePaid extends Notification implements QontakNotification
+class InvoicePaid extends Notification implements ShouldQueue, QontakNotification, QontakShouldDelay
 {
     use Queueable;
- 
+
     public function via($notifiable): array
     {
         return [QontakChannel::class];
     }
- 
+
     public function toQontak($notifiable): Envelope
     {
-        // First create message object
-        $receiver = new Receiver('+6281318788271', 'Nuradiyana');
-        $message = new Message($receiver);
-        
-        // Then create envelope object and return it
-        return new Envelope('templateId', 'channelId', $message);
+        $message = new Message(new Receiver('6281234567890', 'John Doe'));
+
+        return new Envelope('template-id', 'channel-integration-id', $message);
+    }
+
+    // [Optional] seconds to release the job for on HTTP 429 when the API gives no delay
+    public function getReleaseDelay(): int
+    {
+        return 30;
     }
 }
 ```
 
-### Events
+When the notification is queued and Qontak answers 429, the job is released back to the queue instead of failing.
 
-Pass any [PSR-14](https://www.php-fig.org/psr/psr-14/) dispatcher in `ClientOptions`. Dispatched events, all in
-`Inisiatif\WhatsappQontakPhp\Events`:
+### Testing your application
 
-| Event | When |
-| --- | --- |
-| `MessageSending` | before every HTTP attempt |
-| `MessageSent` | message accepted, carries the `Response` and the duration |
-| `MessageRateLimited` | on every HTTP 429, tells whether the client retries |
-| `MessageFailed` | right before `send()` throws |
+`ClientFactory::makeTestingClient()` returns a `NullClient` that sends nothing and returns a fake `Response`.
 
-```php
-use Inisiatif\WhatsappQontakPhp\ClientOptions;
-use Inisiatif\WhatsappQontakPhp\Events\CallableEventDispatcher;
+## Migrating from the legacy API
 
-// Laravel's dispatcher is not PSR-14, bridge it with a closure
-$options = new ClientOptions(
-    eventDispatcher: new CallableEventDispatcher(fn (object $event) => event($event)),
-);
+Qontak deprecated `service-chat.qontak.com`, `chat-service.qontak.com` and `app.qontak.com` in favour of
+`api.mekari.com`, which only accepts HMAC. The access token and refresh token shown in Qontak settings
+belong to the legacy host and do not work on `api.mekari.com`.
 
-$client = new Client($credentials, null, $logger, $options);
-```
+Existing code keeps working: a `Credential` built with a username and password still uses the legacy OAuth
+password grant on the old host, and triggers an `E_USER_DEPRECATED` notice. To migrate:
 
-### Rate limit
+1. [Get Mekari API credentials](#getting-credentials). They are different from the old Qontak client ID and secret.
+2. Replace `new Credential($username, $password, $clientId, $clientSecret)` with
+   `Credential::hmac($clientId, $clientSecret)`, or remove `username` and `password` from the config array
+   (you can also force it with `'auth' => 'hmac'`).
 
-An HTTP 429 throws `RateLimitException` (a `ClientSendingException` with code `429`).
-`getRetryAfter()` returns the seconds to wait, read from `Retry-After`, `RateLimit-*` / `X-RateLimit-*` headers
-or the legacy `rate_limit_reset` body.
+Until you migrate, pass a [PSR-16](https://www.php-fig.org/psr/psr-16/) cache in `ClientOptions(cache: ...)`
+to share the legacy access token between workers instead of requesting one per process.
 
-- **Queued notifications**: `QontakChannel` releases the job back to the queue for that delay (+2 seconds).
-- **In-process retry** (off by default): `new ClientOptions(retryPolicy: new RetryPolicy(maxRetries: 2, maxDelaySeconds: 10))`.
-  Only 429 is retried. Server errors (5xx) are never retried, because the broadcast endpoint is not idempotent.
+## Development
 
-### Migrating from the legacy Qontak API
-
-`service-chat.qontak.com` is deprecated by Qontak. Existing code keeps working without changes:
-a `Credential` with a username and password still uses the old OAuth password grant, and triggers an
-`E_USER_DEPRECATED` notice. To migrate:
-
-1. Create a Mekari API application and get its client ID and client secret (these are different from the old Qontak ones).
-2. Replace `new Credential($username, $password, $clientId, $clientSecret)` with `Credential::hmac($clientId, $clientSecret)`,
-   or remove `username` / `password` from the config array.
-
-Until then, pass a [PSR-16](https://www.php-fig.org/psr/psr-16/) cache in `ClientOptions(cache: ...)` to share the
-legacy access token between workers.
-
-## Testing
-
-🧹 Fixing codebase with **Easy Coding Standard**:
+🧹 Fix the code style with **Easy Coding Standard**:
 
 ```bash
 composer ecs
 ```
 
-⚗️ Run static analysis using **Psalm**:
+⚗️ Run static analysis with **Psalm** (Psalm 4 runs on PHP 8.3 or older):
 
 ```bash
 composer psalm
 ```
 
-🚀 Run the entire test suite:
+🚀 Run the test suite:
 
 ```bash
 composer test
