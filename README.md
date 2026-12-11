@@ -137,8 +137,20 @@ try {
 An HTTP 429 throws `RateLimitException` (code `429`). `getRetryAfter()` reads the `Retry-After` header,
 then `RateLimit-*` / `X-RateLimit-*` headers, then the legacy `rate_limit_reset` value in the body.
 
-- **Queued notifications**: `QontakChannel` releases the job back to the queue for that delay plus 2 seconds.
-  When the API gives no delay, it uses `QontakShouldDelay::getReleaseDelay()` if the notification implements it.
+- **Queued notifications and jobs**: use the `ReleaseOnRateLimit` job middleware, it releases the job back to the
+  queue for that delay plus 2 seconds (30 + 2 when the API gives no delay). The `QueuedQontakNotification` trait
+  wires it for a queued notification, see [Using in Laravel](#using-in-laravel-as-notification-channel).
+  For a job that sends through the client or a non queued notification, add it yourself:
+  ```php
+  use Inisiatif\WhatsappQontakPhp\Illuminate\ReleaseOnRateLimit;
+
+  public function middleware(): array
+  {
+      return [new ReleaseOnRateLimit(fallbackSeconds: 30)];
+  }
+  ```
+  `QontakChannel` cannot release a queued notification by itself: Laravel hands the queue job to
+  `SendQueuedNotifications`, not to the notification, so without the middleware a 429 fails the job.
 - **In process retry** is off by default. Enable it with `RetryPolicy`:
   ```php
   new ClientOptions(retryPolicy: new RetryPolicy(maxRetries: 2, maxDelaySeconds: 10));
@@ -230,10 +242,12 @@ use Inisiatif\WhatsappQontakPhp\Illuminate\Envelope;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
 use Inisiatif\WhatsappQontakPhp\Illuminate\QontakNotification;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QueuedQontakNotification;
 
 class InvoicePaid extends Notification implements ShouldQueue, QontakNotification, QontakShouldDelay
 {
     use Queueable;
+    use QueuedQontakNotification;
 
     public function via($notifiable): array
     {
@@ -255,7 +269,14 @@ class InvoicePaid extends Notification implements ShouldQueue, QontakNotificatio
 }
 ```
 
-When the notification is queued and Qontak answers 429, the job is released back to the queue instead of failing.
+`QueuedQontakNotification` adds:
+
+- `middleware()`: `ReleaseOnRateLimit`, so a 429 releases the job instead of failing it.
+- `$maxExceptions = 1`: any other error fails the job at once. The broadcast endpoint is not idempotent, a retry
+  after a timeout or 5xx could send the message twice.
+- `retryUntil()`: 429s are waited out for up to one hour. Override the method to change it.
+
+Remove `$tries` from the notification: a released job counts as an attempt, so `$tries = 1` fails it on the retry.
 
 ### Testing your application
 
