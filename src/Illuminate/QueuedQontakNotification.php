@@ -11,12 +11,13 @@ use DateTimeInterface;
  * For a queued Qontak notification: wait out a 429 on the queue, but never repeat a send that failed for another
  * reason, because the broadcast endpoint is not idempotent.
  *
- * Use it next to Laravel's Queueable trait. Override retryUntil() to change how long 429s are waited out.
+ * Use it next to Laravel's Queueable trait. Implement QontakBulkNotification for bulk sends. Override retryUntil()
+ * to change how long the job may wait for the rate limit.
  */
 trait QueuedQontakNotification
 {
     /**
-     * The first exception fails the job. Releases after a 429 are not exceptions.
+     * The first exception fails the job. Releases after a 429 or by the throttle are not exceptions.
      */
     public int $maxExceptions = 1;
 
@@ -31,11 +32,11 @@ trait QueuedQontakNotification
     {
         $fallback = $this instanceof QontakShouldDelay ? $this->getReleaseDelay() : 30;
 
-        return [new ReleaseOnRateLimit($fallback)];
+        return [new ReleaseOnRateLimit($fallback, $this instanceof QontakBulkNotification)];
     }
 
     public function retryUntil(): DateTimeInterface
     {
-        return new DateTimeImmutable('+1 hour');
+        return new DateTimeImmutable('+6 hours');
     }
 }

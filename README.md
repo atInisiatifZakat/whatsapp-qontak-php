@@ -159,6 +159,41 @@ then `RateLimit-*` / `X-RateLimit-*` headers, then the legacy `rate_limit_reset`
   wait longer than `maxDelaySeconds`. Only 429 is retried: server errors (5xx) never are, because the broadcast
   endpoint is not idempotent and a retry could send the message twice.
 
+### Staying under the rate limit
+
+Qontak limits requests per organization, e.g. `rate_limit_limit: 100` in the 429 body. Register a `Throttle` so
+queued sends never reach it, and `ReleaseOnRateLimit` releases a job instead of calling Qontak when the budget of
+the current window is used up:
+
+```php
+use Inisiatif\WhatsappQontakPhp\RateLimit\Throttle;
+use Inisiatif\WhatsappQontakPhp\Illuminate\ReleaseOnRateLimit;
+use Inisiatif\WhatsappQontakPhp\Illuminate\LaravelCounterStore;
+
+// AppServiceProvider::boot()
+ReleaseOnRateLimit::useThrottle(fn () => Throttle::fromArray(
+    new LaravelCounterStore($this->app->make('cache')->store('redis')),
+    [
+        'rate_limit' => 40,         // sends per window for this application
+        'rate_limit_window' => 1,   // seconds
+        'bulk_share' => 0.5,        // part of the budget bulk notifications may use
+        'prefix' => 'qontak-throttle',
+    ],
+));
+```
+
+- The counters live in the cache store you pass. Use one with atomic increments shared by all workers (redis,
+  database, memcached).
+- **Several applications on one Qontak account**: each one needs its own share, and the shares together must stay
+  under the account limit (e.g. 40 + 30 + 10 for a limit of 100, keeping a margin). Applications with a common cache
+  store may share one budget by using the same store and prefix.
+- Notifications implementing `QontakBulkNotification` only use `bulk_share` of the budget, so transactional
+  messages are not stuck behind a mass send.
+- After a 429 that still gets through, every worker of the application pauses until Qontak resets.
+- Released jobs are spread over a few seconds, so they do not all wake up in the same window.
+- Only queued sends that run through the middleware are throttled. A notification sent with `notifyNow()` outside a
+  job is not.
+
 ### Events
 
 Pass any [PSR-14](https://www.php-fig.org/psr/psr-14/) dispatcher in `ClientOptions`. All events live in
