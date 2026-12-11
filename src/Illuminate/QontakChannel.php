@@ -5,18 +5,20 @@ declare(strict_types=1);
 namespace Inisiatif\WhatsappQontakPhp\Illuminate;
 
 use Inisiatif\WhatsappQontakPhp\ClientInterface;
+use Inisiatif\WhatsappQontakPhp\RateLimit\RateLimit;
+use Inisiatif\WhatsappQontakPhp\Exceptions\RateLimitException;
 use Inisiatif\WhatsappQontakPhp\Exceptions\ClientSendingException;
 
 final class QontakChannel
 {
     /**
-     * @var ClientInterface
+     * Seconds added on top of the announced reset, so the job does not wake up right at the edge.
      */
-    private $client;
+    private const RELEASE_MARGIN = 2;
 
-    public function __construct(ClientInterface $client)
-    {
-        $this->client = $client;
+    public function __construct(
+        private ClientInterface $client
+    ) {
     }
 
     /**
@@ -27,40 +29,44 @@ final class QontakChannel
         $envelope = $notification->toQontak($notifiable);
 
         try {
-            $this->client->send(
-                $envelope->getTemplateId(),
-                $envelope->getChannelId(),
-                $envelope->getMessage()
-            );
+            $this->client->send($envelope->getTemplateId(), $envelope->getChannelId(), $envelope->getMessage());
         } catch (ClientSendingException $e) {
-            if ($e->getCode() === 429) {
-                if (property_exists($notification, 'job') && $notification->job !== null) {
-                    $delay = 0;
+            $job = $this->queuedJob($notification);
 
-                    if ($notification instanceof QontakShouldDelay) {
-                        $delay = $notification->getReleaseDelay();
-                    }
-
-                    // get delay from rate_limit_reset
-                    $errorResponse = json_decode($e->getMessage(), true);
-
-                    if (isset($errorResponse['error']['messages']) && is_array($errorResponse['error']['messages'])) {
-                        foreach ($errorResponse['error']['messages'] as $message) {
-                            if (is_string($message) && str_starts_with($message, 'rate_limit_reset:')) {
-                                $delay = (int) trim(str_replace('rate_limit_reset:', '', $message));
-                                break;
-                            }
-                        }
-                    }
-
-                    $delay = max(2, $delay + 2);
-
-                    $notification->job->release($delay);
-                    return;
-                }
+            if ($e->getCode() !== 429 || $job === null) {
+                throw $e;
             }
 
-            throw $e;
+            $job->release($this->releaseDelay($notification, $e));
         }
+    }
+
+    /**
+     * The queue job, set by Laravel's InteractsWithQueue when the notification is queued.
+     */
+    private function queuedJob(QontakNotification $notification): ?QueuedJob
+    {
+        if (! \property_exists($notification, 'job')) {
+            return null;
+        }
+
+        /**
+         * @psalm-suppress NoInterfaceProperties
+         * @var mixed $job
+         */
+        $job = $notification->job;
+
+        return \is_object($job) && \is_callable([$job, 'release']) ? new QueuedJob($job) : null;
+    }
+
+    private function releaseDelay(QontakNotification $notification, ClientSendingException $e): int
+    {
+        $retryAfter = $e instanceof RateLimitException
+            ? $e->getRetryAfter()
+            : RateLimit::fromBody($e->getMessage())->getRetryAfter();
+
+        $fallback = $notification instanceof QontakShouldDelay ? $notification->getReleaseDelay() : 0;
+
+        return \max(self::RELEASE_MARGIN, ($retryAfter ?? $fallback) + self::RELEASE_MARGIN);
     }
 }

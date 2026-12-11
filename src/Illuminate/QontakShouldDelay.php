@@ -6,5 +6,8 @@ namespace Inisiatif\WhatsappQontakPhp\Illuminate;
 
 interface QontakShouldDelay
 {
-  public function getReleaseDelay(): int;
+    /**
+     * Seconds to release the job for on 429 when the API does not announce a reset time.
+     */
+    public function getReleaseDelay(): int;
 }

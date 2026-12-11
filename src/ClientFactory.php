@@ -10,34 +10,50 @@ use Psr\Http\Client\ClientInterface as HttpClient;
 final class ClientFactory
 {
     /**
-     * @var Client|null
+     * @var array<string, Client>
      */
-    private static $client = null;
+    private static array $clients = [];
+
+    private static ?NullClient $nullClient = null;
 
     /**
-     * @var NullClient|null
+     * Config keys: client_id, client_secret, and optionally auth, username, password (legacy OAuth),
+     * base_url, max_retries, max_retry_delay.
+     *
+     * The same config and dependencies return the same instance.
      */
-    private static $nullClient = null;
+    public static function makeFromArray(
+        array $config,
+        ?HttpClient $httpClient = null,
+        ?LoggerInterface $logger = null,
+        ?ClientOptions $options = null,
+    ): ClientInterface {
+        $key = \sha1(\serialize([
+            $config,
+            $httpClient ? \spl_object_id($httpClient) : null,
+            $logger ? \spl_object_id($logger) : null,
+            $options ? \spl_object_id($options) : null,
+        ]));
 
-    public static function makeFromArray(array $config, HttpClient $httpClient = null, LoggerInterface $logger = null): ClientInterface
-    {
-        if (! self::$client instanceof Client) {
-            self::$client = new Client(
-                Credential::fromArray($config),
-                $httpClient,
-                $logger
-            );
-        }
-
-        return self::$client;
+        return self::$clients[$key] ??= new Client(
+            Credential::fromArray($config),
+            $httpClient,
+            $logger,
+            $options ?? ClientOptions::fromArray($config),
+        );
     }
 
     public static function makeTestingClient(): ClientInterface
     {
-        if (! self::$nullClient instanceof NullClient) {
-            self::$nullClient = new NullClient();
-        }
+        return self::$nullClient ??= new NullClient();
+    }
 
-        return self::$nullClient;
+    /**
+     * Forget memoized clients (useful in tests or long running workers after a config change).
+     */
+    public static function flush(): void
+    {
+        self::$clients = [];
+        self::$nullClient = null;
     }
 }

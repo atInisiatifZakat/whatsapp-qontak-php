@@ -13,8 +13,12 @@
         "php": "^8.0",
         "ext-json": "*",
         "php-http/client-common": "^2.5",
+        "php-http/discovery": "^1.14",
+        "psr/event-dispatcher": "^1.0",
         "psr/http-client-implementation": "^1.0",
+        "psr/http-factory": "^1.0",
         "psr/log": "^3.0",
+        "psr/simple-cache": "^1.0 || ^2.0 || ^3.0",
         "webmozart/assert": "^1.11"
     },
     "require-dev": {
@@ -38,7 +42,7 @@
     "config": {
         "sort-packages": true,
         "allow-plugins": {
-            "php-http/discovery": true
+            "php-http/discovery": false
         }
     },
     "scripts": {

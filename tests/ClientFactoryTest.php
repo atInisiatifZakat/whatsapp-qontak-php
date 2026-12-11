@@ -15,6 +15,7 @@ final class ClientFactoryTest extends TestCase
 {
     protected function tearDown(): void
     {
+        ClientFactory::flush();
         Mockery::close();
     }
 
@@ -52,5 +53,21 @@ final class ClientFactoryTest extends TestCase
 
         $client2 = ClientFactory::makeFromArray($config, $httpClient);
         $this->assertSame($client1, $client2);
+    }
+
+    public function test_different_config_creates_different_client(): void
+    {
+        $httpClient = Mockery::mock(HttpMethodsClientInterface::class)->makePartial();
+
+        $client1 = ClientFactory::makeFromArray([
+            'client_id' => 'first',
+            'client_secret' => 'secret',
+        ], $httpClient);
+        $client2 = ClientFactory::makeFromArray([
+            'client_id' => 'second',
+            'client_secret' => 'secret',
+        ], $httpClient);
+
+        $this->assertNotSame($client1, $client2);
     }
 }

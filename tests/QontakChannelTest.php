@@ -1,102 +1,147 @@
 <?php
 
-use Http\Client\Common\HttpMethodsClientInterface;
-use Http\Discovery\Psr17Factory;
-use Inisiatif\WhatsappQontakPhp\Client;
-use Inisiatif\WhatsappQontakPhp\ClientInterface;
-use Inisiatif\WhatsappQontakPhp\Credential;
+declare(strict_types=1);
+
+namespace Inisiatif\WhatsappQontakPhp\Tests;
+
+use Mockery;
+use stdClass;
+use Mockery\MockInterface;
+use Mockery\Adapter\Phpunit\MockeryPHPUnitIntegration;
+use Nyholm\Psr7\Response as HttpResponse;
 use PHPUnit\Framework\TestCase;
-use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
-use Inisiatif\WhatsappQontakPhp\Exceptions\ClientSendingException;
-use Inisiatif\WhatsappQontakPhp\Illuminate\Envelope;
-use Inisiatif\WhatsappQontakPhp\Illuminate\QontakNotification;
-use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
+use Inisiatif\WhatsappQontakPhp\Response;
+use Inisiatif\WhatsappQontakPhp\ClientInterface;
 use Inisiatif\WhatsappQontakPhp\Message\Message;
 use Inisiatif\WhatsappQontakPhp\Message\Receiver;
-use Psr\Http\Message\ResponseInterface;
+use Inisiatif\WhatsappQontakPhp\Illuminate\Envelope;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QontakChannel;
+use Inisiatif\WhatsappQontakPhp\Exceptions\RateLimitException;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QontakShouldDelay;
+use Inisiatif\WhatsappQontakPhp\Illuminate\QontakNotification;
+use Inisiatif\WhatsappQontakPhp\Exceptions\ClientSendingException;
 
 final class QontakChannelTest extends TestCase
 {
-  public function test_it_sends_message_successfully(): void
-  {
-    // $client = $this->createMock(ClientInterface::class);
-    $credential = new Credential('username', 'password', 'clientId', 'secret');
+    use MockeryPHPUnitIntegration;
 
-    $mResponse = Mockery::mock(ResponseInterface::class);
-    $mResponse->expects('getBody')->andReturn(
-      (new Psr17Factory())->createStream('{"access_token":"access-token","token_type":"bearer","expires_in":31556952,"refresh_token":"refresh-token","created_at":1663138844}')
-    );
-    $mResponse->expects('getStatusCode')->andReturn(200)->times(3);
-    $mResponse->expects('getBody')->andReturn(
-      (new Psr17Factory())->createStream('{"status": "success", "data": { "id": "dataId", "name": "Foo Bar"}}')
-    );
+    public function test_it_sends_message_successfully(): void
+    {
+        $envelope = $this->envelope();
 
-    $httpClient = Mockery::mock(HttpMethodsClientInterface::class)->makePartial();
-    $httpClient->expects('post')->andReturn($mResponse)->twice();
-    $client = new Client($credential, $httpClient);
+        $client = Mockery::mock(ClientInterface::class);
+        $client->expects('send')
+            ->with('template-id', 'channel-id', $envelope->getMessage())
+            ->andReturn(new Response('messageId', 'Foo bar'));
 
+        (new QontakChannel($client))->send(new stdClass(), $this->notification($envelope));
+    }
 
-    $receiver = new Receiver('+628000000000', 'Foo bar');
-    $message = new Message($receiver);
-    $envelope = new Envelope('template-id', 'channel-id', $message);
+    public function test_it_releases_job_using_rate_limit_exception(): void
+    {
+        $exception = RateLimitException::fromResponse(new HttpResponse(429, [
+            'Retry-After' => '10',
+        ], '{}'));
 
-    $notification = $this->createMock(QontakNotification::class);
-    $notification->method('toQontak')->willReturn($envelope);
+        $job = Mockery::mock(stdClass::class);
+        // retry after + 2 seconds margin
+        $job->expects('release')->with(12);
 
-    $httpClient->expects('post')->andReturn($mResponse)->twice();
+        $this->channelThrowing($exception)->send(new stdClass(), $this->notification($this->envelope(), $job));
+    }
 
-    $channel = new QontakChannel($client);
-    $channel->send(new \stdClass(), $notification);
+    public function test_it_releases_job_from_legacy_body_of_plain_exception(): void
+    {
+        // Other ClientInterface implementations may still throw a plain ClientSendingException.
+        $body = (string) \json_encode([
+            'status' => 'error',
+            'error' => [
+                'code' => 429,
+                'messages' => [
+                    'Too many requests',
+                    'organization_id: 01c228aa-381d-4b88-a0e4-8bb0ef10c7fe',
+                    'rate_limit_limit: 100',
+                    'rate_limit_remaining: 0',
+                    'rate_limit_reset: 10',
+                ],
+            ],
+        ]);
 
-    $this->assertTrue(true);
-  }
+        $job = Mockery::mock(stdClass::class);
+        $job->expects('release')->with(12);
 
-  public function test_it_releases_job_when_rate_limited(): void
-  {
-    $credential = new Credential('username', 'password', 'clientId', 'secret');
+        $this->channelThrowing(new ClientSendingException($body, 429))
+            ->send(new stdClass(), $this->notification($this->envelope(), $job));
+    }
 
-    $rateLimitResponse = Mockery::mock(ResponseInterface::class);
-    $rateLimitResponse->shouldReceive('getStatusCode')->andReturn(429);
-    $rateLimitResponse->shouldReceive('getBody')->andReturn(
-      (new Psr17Factory())->createStream(json_encode([
-        'status' => 'error',
-        'error' => [
-          'code' => 429,
-          'messages' => [
-            'Too many requests',
-            'organization_id: 01c228aa-381d-4b88-a0e4-8bb0ef10c7fe',
-            'rate_limit_limit: 100',
-            'rate_limit_remaining: 0',
-            'rate_limit_reset: 10'
-          ],
-        ]
-      ]))
-    );
+    public function test_it_uses_notification_delay_when_reset_is_unknown(): void
+    {
+        $job = Mockery::mock(stdClass::class);
+        $job->expects('release')->with(32);
 
-    $httpClient = Mockery::mock(HttpMethodsClientInterface::class);
-    $httpClient->shouldReceive('post')->andThrow(
-      new ClientSendingException($rateLimitResponse->getBody()->getContents(), 429)
-    );
+        $notification = new class($this->envelope(), $job) implements QontakNotification, QontakShouldDelay {
+            public function __construct(
+                private Envelope $envelope,
+                public ?object $job
+            ) {
+            }
 
-    $client = new Client($credential, $httpClient);
+            public function toQontak($notifiable): Envelope
+            {
+                return $this->envelope;
+            }
 
-    $mockJob = Mockery::mock(stdClass::class);
-    // rate_limit_reset + 2 = 12 seconds delay
-    $mockJob->shouldReceive('release')->with(12)->once();
+            public function getReleaseDelay(): int
+            {
+                return 30;
+            }
+        };
 
-    $notification = Mockery::mock(QontakNotification::class);
-    $notification->job = $mockJob;
+        $this->channelThrowing(RateLimitException::fromResponse(new HttpResponse(429)))->send(new stdClass(), $notification);
+    }
 
-    $receiver = new Receiver('+628000000000', 'Foo bar');
-    $message = new Message($receiver);
-    $envelope = new Envelope('template-id', 'channel-id', $message);
+    public function test_it_rethrows_rate_limit_when_not_queued(): void
+    {
+        $this->expectException(RateLimitException::class);
 
-    $notification->shouldReceive('toQontak')->andReturn($envelope);
+        $this->channelThrowing(RateLimitException::fromResponse(new HttpResponse(429)))
+            ->send(new stdClass(), $this->notification($this->envelope()));
+    }
 
-    $channel = new QontakChannel($client);
+    public function test_it_rethrows_other_errors(): void
+    {
+        $job = Mockery::mock(stdClass::class);
+        $job->expects('release')->never();
 
-    $channel->send(new \stdClass(), $notification);
+        $this->expectException(ClientSendingException::class);
+        $this->expectExceptionCode(422);
 
-    $this->assertTrue(true);
-  }
+        $this->channelThrowing(new ClientSendingException('invalid', 422))
+            ->send(new stdClass(), $this->notification($this->envelope(), $job));
+    }
+
+    private function channelThrowing(ClientSendingException $exception): QontakChannel
+    {
+        $client = Mockery::mock(ClientInterface::class);
+        $client->expects('send')->andThrow($exception);
+
+        return new QontakChannel($client);
+    }
+
+    private function envelope(): Envelope
+    {
+        return new Envelope('template-id', 'channel-id', new Message(new Receiver('+628000000000', 'Foo bar')));
+    }
+
+    /**
+     * @return QontakNotification&MockInterface
+     */
+    private function notification(Envelope $envelope, ?object $job = null): QontakNotification
+    {
+        $notification = Mockery::mock(QontakNotification::class);
+        $notification->shouldReceive('toQontak')->andReturn($envelope);
+        $notification->job = $job;
+
+        return $notification;
+    }
 }
